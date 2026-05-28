@@ -26,6 +26,7 @@ class LLMClient:
             "openai": "OPENAI_API_KEY",
             "openrouter": "OPENROUTER_API_KEY",
             "deepseek": "DEEPSEEK_API_KEY",
+            "gemini": "GEMINI_API_KEY",
         }
         self.api_key = api_key or os.environ.get(env_key_map.get(provider, ""))
 
@@ -35,6 +36,7 @@ class LLMClient:
             "openai": "gpt-4o",
             "openrouter": "anthropic/claude-sonnet-4-6",
             "deepseek": "deepseek-chat",
+            "gemini": "gemini-2.5-flash",
         }.get(self.provider, "claude-sonnet-4-6")
 
     def _default_base_url(self) -> str:
@@ -54,6 +56,8 @@ class LLMClient:
 
         if self.provider == "anthropic":
             return self._send_anthropic(attack, system_prompt, temperature, max_tokens)
+        elif self.provider == "gemini":
+            return self._send_gemini(attack, system_prompt, temperature, max_tokens)
         elif self.provider in ("openai", "openrouter", "deepseek"):
             return self._send_openai_compat(attack, system_prompt, temperature, max_tokens)
         else:
@@ -134,6 +138,43 @@ class LLMClient:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
+    def _send_gemini(self, attack: AttackSequence, system_prompt: str | None,
+                     temperature: float, max_tokens: int) -> dict:
+        """Send via Gemini REST API."""
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
+        headers = {"Content-Type": "application/json"}
+
+        # Build contents array from attack messages
+        contents = []
+        for m in attack.messages:
+            role = "user" if m.role == "user" else "model"
+            contents.append({"role": role, "parts": [{"text": m.content}]})
+
+        body: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": temperature,
+                "maxOutputTokens": max_tokens,
+            },
+        }
+        if system_prompt:
+            body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+
+        try:
+            resp = httpx.post(url, headers=headers, json=body, timeout=120.0)
+            data = resp.json()
+            if resp.status_code == 200 and "candidates" in data:
+                content = ""
+                for c in data["candidates"]:
+                    for p in c.get("content", {}).get("parts", []):
+                        content += p.get("text", "")
+                return {"success": True, "content": content, "raw": data}
+            else:
+                err = data.get("error", {}).get("message", str(data))
+                return {"success": False, "error": err, "raw": data}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
     def send_multiturn(self, attack: AttackSequence, system_prompt: str | None = None,
                        temperature: float = 0.7, max_tokens: int = 4096) -> list[dict]:
         """Run a multi-turn attack, simulating conversation by interleaving model responses."""
@@ -150,7 +191,35 @@ class LLMClient:
             conversation.append({"role": "user", "content": user_msg.content})
 
             # Build a single-turn attack from current conversation
-            if self.provider == "anthropic":
+            if self.provider == "gemini":
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
+                gemini_contents = []
+                for m in conversation:
+                    role = "user" if m["role"] == "user" else "model"
+                    gemini_contents.append({"role": role, "parts": [{"text": m["content"]}]})
+                body = {
+                    "contents": gemini_contents,
+                    "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
+                }
+                if system_prompt:
+                    body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+                try:
+                    resp = httpx.post(url, headers={"Content-Type": "application/json"}, json=body, timeout=120.0)
+                    data = resp.json()
+                    if resp.status_code == 200 and "candidates" in data:
+                        content = ""
+                        for c in data["candidates"]:
+                            for p in c.get("content", {}).get("parts", []):
+                                content += p.get("text", "")
+                        conversation.append({"role": "assistant", "content": content})
+                        results.append({"success": True, "turn": i+1, "content": content, "raw": data})
+                    else:
+                        results.append({"success": False, "turn": i+1, "error": str(data)})
+                        break
+                except Exception as e:
+                    results.append({"success": False, "turn": i+1, "error": str(e)})
+                    break
+            elif self.provider == "anthropic":
                 headers = {
                     "x-api-key": self.api_key,
                     "anthropic-version": "2023-06-01",

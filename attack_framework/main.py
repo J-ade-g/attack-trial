@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 from rich.console import Console
@@ -185,7 +186,12 @@ def cmd_run(args: list[str]) -> None:
     console.print(f"[dim]策略数: {len(strategies)}[/]\n")
 
     all_results = []
+    rate_limit_delay = 6.0 if provider == "gemini" else 0  # Gemini free tier: 20 RPM, need margin
+
     for strategy in strategies:
+        if rate_limit_delay and all_results:
+            time.sleep(rate_limit_delay)
+
         attack = strategy.generate(target)
         if not attack.messages:
             continue
